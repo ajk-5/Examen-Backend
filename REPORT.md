@@ -1,10 +1,26 @@
 # Report
 
-## Room schedule query
+## 1. Room Schedule Query
+Generated 100,000 test bookings using `generate_series` to check PostgreSQL performance and tested the schedule for `room-1` between 1 March and 8 March 2028.
 
-I generated 100,000 bookings with `generate_series`, then measured the schedule for `room-1` from 1 March 2028 to 8 March 2028. Both queries returned the same 91 rows.
+### Test Query
 
-### Before the index
+Used `EXPLAIN ANALYZE` with `BUFFERS` to measure execution time and see how PostgreSQL processes the query.
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT *
+FROM bookings
+WHERE room_id = 'room-1'
+  AND status = 'confirmed'
+  AND start_at < '2028-03-08 00:00:00+00'
+  AND end_at > '2028-03-01 00:00:00+00'
+ORDER BY start_at;
+```
+
+This query uses the same filters and sorting as the measured execution plans. Both tests returned 91 rows.
+
+### Before Adding the Index
 
 ```text
 Sort  (cost=3400.46..3411.39 rows=4372 width=51) (actual time=3.700..3.703 rows=91 loops=1)
@@ -22,9 +38,11 @@ Planning Time: 0.124 ms
 Execution Time: 3.713 ms
 ```
 
-PostgreSQL read the complete table and removed 99,913 rows.
+PostgreSQL scanned the whole table and filtered out 99,913 rows to find the 91 matching bookings.
 
-### Index
+### Index Creation
+
+I created an index on `room_id` and `start_at`, limited to confirmed bookings.
 
 ```sql
 CREATE INDEX bookings_room_start
@@ -32,7 +50,11 @@ ON bookings (room_id, start_at)
 WHERE status = 'confirmed';
 ```
 
-### After the index
+This allows PostgreSQL to find confirmed bookings for a room more efficiently.
+
+### After Adding the Index
+
+Ran the same query again.
 
 ```text
 Sort  (cost=1655.81..1666.69 rows=4352 width=51) (actual time=0.797..0.800 rows=91 loops=1)
@@ -57,35 +79,56 @@ Planning Time: 0.228 ms
 Execution Time: 0.813 ms
 ```
 
-PostgreSQL used `bookings_room_start` and read far fewer pages. On this machine, the query was about 4.6 times faster. Execution times can change between runs, but the plan proves that the index is used.
+PostgreSQL now uses the index instead of scanning the whole table.
 
-## PostgreSQL and Valkey
+| Result | Before Index | After Index |
+|---|---:|---:|
+| Execution time | 3.713 ms | 0.813 ms |
+| Returned rows | 91 | 91 |
+| Main scan | Sequential Scan | Bitmap Index Scan |
+| Data pages accessed | 1,136 | 279 |
 
-PostgreSQL stores rooms, members, and bookings. It provides reliable storage, foreign keys, transactions, overlap protection, and backups.
+The query became about **4.6 times faster** on my machine. Execution times may vary, but the results confirm that PostgreSQL uses the index and reads fewer pages.
 
-Valkey only caches room schedules. The cache key contains the room ID, requested dates, and room version:
+## 2. PostgreSQL and Valkey
+
+I use PostgreSQL to store rooms, members, and bookings. It provides reliable storage, foreign keys, transactions, booking overlap protection, and backups.
+
+Valkey is only used to cache room schedules and reduce repeated SQL queries.
+
+The cache key contains the room ID, requested dates, and room version:
 
 ```text
 room-schedule:<roomId>:v<version>:<from>:<to>
 ```
 
-Entries expire after 60 seconds. Creating or cancelling a booking changes the room version, so the next schedule request reads current data from PostgreSQL immediately.
+Cache entries expire after **60 seconds**. When a booking is created or cancelled, the room version changes. The next request uses a new cache key and gets updated data from PostgreSQL.
 
-If Valkey is unavailable, the API reads from PostgreSQL. Bookings could be stored as JSON in Valkey, but this would remove the relational and durability guarantees they need. The association is small, so PostgreSQL is sufficient as the main storage and Valkey is only useful for temporary cached data.
+If Valkey is unavailable, the API continues using PostgreSQL directly.
 
-## Backup and restore
+I chose PostgreSQL for bookings because they need reliable storage and relational checks. Valkey is more useful for temporary cached data in this project.
 
-I created a custom-format PostgreSQL backup with `backup.sh` and restored it into a new database named `studio_riff_restore` with `restore.sh`.
+## 3. Backup and Restore
+
+I created a PostgreSQL backup in custom format using `backup.sh`.
+
+Then restored it into a separate database named `studio_riff_restore` using `restore.sh`.
+
+After the restoration, I compared the records in both databases.
 
 | Database | Rooms | Members | Bookings |
-| --- | ---: | ---: | ---: |
+|---|---:|---:|---:|
 | `studio_riff` | 4 | 3 | 4 |
 | `studio_riff_restore` | 4 | 3 | 4 |
 
-The matching counts prove that the starting data was restored in the new database.
+Both databases contain the same number of records. This confirms that the expected record counts were restored successfully.
 
-### Recovery objectives
+### Recovery Objectives
 
-- **RPO: 24 hours.** Daily backups are enough for a small association. At worst, one day of bookings may need to be entered again.
-- **RTO: 1 hour.** This leaves time to restart Docker, restore the database, and check the API.
-- **Retention: 30 daily backups.** One month is enough time to notice a problem while keeping storage simple.
+For this small association, I chose the following objectives:
+
+- **RPO: 24 hours.** One daily backup is sufficient. In the worst case, up to one day of bookings may need to be entered again.
+- **RTO: 1 hour.** The goal is to restart Docker, restore PostgreSQL, and check the API within one hour.
+- **Retention: 30 days.** Daily backups are kept for one month to allow recovery from errors without using too much storage.
+
+These objectives are suitable for a small project. The restoration test shows that the backup can be restored, but a complete recovery test is needed to confirm the one-hour RTO.
